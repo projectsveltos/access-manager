@@ -63,7 +63,7 @@ func getServiceAccountToDeploy(roleRequest *libsveltosv1beta1.RoleRequest) *core
 	toDeploy := &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      saName,
-			Namespace: getSveltosNamespace(),
+			Namespace: getManagedClusterServiceAccountNamespace(roleRequest),
 			Labels: map[string]string{
 				libsveltosv1beta1.RoleRequestLabel: roleRequestOKLabel,
 			},
@@ -75,12 +75,21 @@ func getServiceAccountToDeploy(roleRequest *libsveltosv1beta1.RoleRequest) *core
 	return toDeploy
 }
 
-// createServiceAccountInManagedCluster create a ServiceAccount with passed in name in the
-// projectsveltos namespace
+// getManagedClusterServiceAccountNamespace returns the namespace, in the managed clusters, of the ServiceAccount
+// for roleRequest: the one set in the RoleRequest, the Sveltos namespace otherwise.
+func getManagedClusterServiceAccountNamespace(roleRequest *libsveltosv1beta1.RoleRequest) string {
+	return libsveltosroles.GetManagedClusterServiceAccountNamespace(roleRequest, getSveltosNamespace())
+}
+
+// createServiceAccountInManagedCluster create a ServiceAccount with passed in name in the namespace
+// the RoleRequest asks for (by default the projectsveltos namespace). The namespace is created if
+// it does not exist.
 func createServiceAccountInManagedCluster(ctx context.Context, remoteClient client.Client,
 	roleRequest *libsveltosv1beta1.RoleRequest) error {
 
-	err := createNamespaceInManagedCluster(ctx, remoteClient, getSveltosNamespace())
+	saNamespace := getManagedClusterServiceAccountNamespace(roleRequest)
+
+	err := createNamespaceInManagedCluster(ctx, remoteClient, saNamespace)
 	if err != nil {
 		return err
 	}
@@ -89,11 +98,11 @@ func createServiceAccountInManagedCluster(ctx context.Context, remoteClient clie
 	saName := libsveltosroles.GetServiceAccountNameInManagedCluster(
 		roleRequest.Spec.ServiceAccountNamespace, roleRequest.Spec.ServiceAccountName)
 	serviceAccount := &corev1.ServiceAccount{}
-	err = remoteClient.Get(ctx, client.ObjectKey{Namespace: getSveltosNamespace(), Name: saName},
+	err = remoteClient.Get(ctx, client.ObjectKey{Namespace: saNamespace, Name: saName},
 		serviceAccount)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			serviceAccount.Namespace = getSveltosNamespace()
+			serviceAccount.Namespace = saNamespace
 			serviceAccount.Name = saName
 			serviceAccount.Labels = map[string]string{libsveltosv1beta1.RoleRequestLabel: roleRequestOKLabel}
 			k8s_utils.AddOwnerReference(serviceAccount, roleRequest)
@@ -105,8 +114,67 @@ func createServiceAccountInManagedCluster(ctx context.Context, remoteClient clie
 	return remoteClient.Update(ctx, serviceAccount)
 }
 
+// listServiceAccountsInManagedCluster returns the ServiceAccounts, in all namespaces, created for the tenant
+// admin of roleRequest and owned by roleRequest.
+func listServiceAccountsInManagedCluster(ctx context.Context, remoteClient client.Client,
+	roleRequest *libsveltosv1beta1.RoleRequest) ([]corev1.ServiceAccount, error) {
+
+	saName := libsveltosroles.GetServiceAccountNameInManagedCluster(
+		roleRequest.Spec.ServiceAccountNamespace, roleRequest.Spec.ServiceAccountName)
+
+	serviceAccountList := &corev1.ServiceAccountList{}
+	err := remoteClient.List(ctx, serviceAccountList,
+		client.MatchingLabels{libsveltosv1beta1.RoleRequestLabel: roleRequestOKLabel})
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]corev1.ServiceAccount, 0)
+	for i := range serviceAccountList.Items {
+		sa := &serviceAccountList.Items[i]
+		if sa.Name == saName && k8s_utils.IsOwnerReference(sa, roleRequest) {
+			result = append(result, *sa)
+		}
+	}
+
+	return result, nil
+}
+
+// removeServiceAccountsInManagedCluster removes roleRequest from the ServiceAccounts created for it, in any
+// namespace but keepNamespace. A ServiceAccount no other RoleRequest is using is deleted.
+// Pass an empty keepNamespace to remove roleRequest from all of them.
+// This is how the ServiceAccount left behind when the RoleRequest namespace changes is cleaned up.
+func removeServiceAccountsInManagedCluster(ctx context.Context, remoteClient client.Client,
+	roleRequest *libsveltosv1beta1.RoleRequest, keepNamespace string, logger logr.Logger) error {
+
+	serviceAccounts, err := listServiceAccountsInManagedCluster(ctx, remoteClient, roleRequest)
+	if err != nil {
+		return err
+	}
+
+	for i := range serviceAccounts {
+		sa := &serviceAccounts[i]
+		if sa.Namespace == keepNamespace {
+			continue
+		}
+
+		logger.V(logs.LogDebug).Info(fmt.Sprintf("removing serviceaccount %s/%s", sa.Namespace, sa.Name))
+		if k8s_utils.IsOnlyOwnerReference(sa, roleRequest) {
+			err = remoteClient.Delete(ctx, sa)
+		} else {
+			k8s_utils.RemoveOwnerReference(sa, roleRequest)
+			err = remoteClient.Update(ctx, sa)
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // getServiceAccountToken returns token for a serviceaccount
-func getServiceAccountToken(ctx context.Context, config *rest.Config, saName string,
+func getServiceAccountToken(ctx context.Context, config *rest.Config, saNamespace, saName string,
 	expiration int64) (*authenticationv1.TokenRequestStatus, error) {
 
 	treq := &authenticationv1.TokenRequest{
@@ -121,7 +189,7 @@ func getServiceAccountToken(ctx context.Context, config *rest.Config, saName str
 	}
 
 	var tokenRequest *authenticationv1.TokenRequest
-	tokenRequest, err = clientset.CoreV1().ServiceAccounts(getSveltosNamespace()).
+	tokenRequest, err = clientset.CoreV1().ServiceAccounts(saNamespace).
 		CreateToken(ctx, saName, treq, metav1.CreateOptions{})
 	if err != nil {
 		return nil, err
@@ -144,7 +212,8 @@ func createServiceAccountSecretForCluster(ctx context.Context, config *rest.Conf
 		expiration = *roleRequest.Spec.ExpirationSeconds
 	}
 	// In the managed cluster, get Token for the ServiceAccount
-	tokenStatus, err := getServiceAccountToken(ctx, config, saName, expiration)
+	tokenStatus, err := getServiceAccountToken(ctx, config, getManagedClusterServiceAccountNamespace(roleRequest),
+		saName, expiration)
 	if err != nil {
 		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to get token for serviceaccount. Err: %v", err))
 		return err
@@ -546,7 +615,7 @@ func getRoleBinding(role *unstructured.Unstructured, roleRequest *libsveltosv1be
 			{
 				Kind:      serviceAccountKind,
 				Name:      saName,
-				Namespace: getSveltosNamespace(),
+				Namespace: getManagedClusterServiceAccountNamespace(roleRequest),
 			},
 		},
 	}
@@ -570,7 +639,7 @@ func getClusterRoleBinding(clusterRole *unstructured.Unstructured, roleRequest *
 			{
 				Kind:      serviceAccountKind,
 				Name:      saName,
-				Namespace: getSveltosNamespace(),
+				Namespace: getManagedClusterServiceAccountNamespace(roleRequest),
 			},
 		},
 	}

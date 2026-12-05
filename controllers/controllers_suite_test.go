@@ -409,3 +409,27 @@ func generateTestClusterAPICRD(kind, pluralKind string) *apiextensionsv1.CustomR
 		},
 	}
 }
+
+// registerServiceAccountNamespace registers roleRequest in cluster, as the RoleRequest reconciler does
+// before queueing a job to deploy the RoleRequest.
+func registerServiceAccountNamespace(roleRequest *libsveltosv1beta1.RoleRequest,
+	cluster *libsveltosv1beta1.SveltosCluster) {
+
+	registry, err := controllers.GetServiceAccountNamespaceRegistry(context.TODO(), testEnv.Client)
+	Expect(err).To(BeNil())
+	clusterRef := &corev1.ObjectReference{
+		Namespace: cluster.Namespace, Name: cluster.Name,
+		Kind: libsveltosv1beta1.SveltosClusterKind, APIVersion: libsveltosv1beta1.GroupVersion.String(),
+	}
+	Expect(controllers.RegisterServiceAccountNamespace(registry, clusterRef, roleRequest)).To(Succeed())
+}
+
+// expectClusterInfoAccepted verifies the API server accepts clusterInfo in a RoleRequest Status. The CRD
+// requires fields (e.g. hash) a unit test, not going through the API server, would not notice missing.
+func expectClusterInfoAccepted(clusterInfo *libsveltosv1beta1.ClusterInfo) {
+	roleRequest := getRoleRequest(nil, nil, randomString(), randomString())
+	Expect(testEnv.Create(context.TODO(), roleRequest)).To(Succeed())
+
+	roleRequest.Status.ClusterInfo = []libsveltosv1beta1.ClusterInfo{*clusterInfo}
+	Expect(testEnv.Status().Update(context.TODO(), roleRequest)).To(Succeed())
+}

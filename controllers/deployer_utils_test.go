@@ -29,6 +29,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2/textlogger"
@@ -102,6 +103,192 @@ var _ = Describe("Deployer utils", func() {
 
 		// returns no error when namespace already exists
 		Expect(controllers.CreateNamespaceInManagedCluster(context.TODO(), c, name)).To(Succeed())
+	})
+
+	It("createServiceAccountInManagedCluster creates ServiceAccount in the namespace set in the RoleRequest", func() {
+		c := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+		saNamespace := randomString()
+		saName := randomString()
+		managedClusterNamespace := randomString()
+		roleRequest := getRoleRequest([]corev1.ConfigMap{}, []corev1.Secret{}, saNamespace, saName)
+		roleRequest.Spec.ManagedClusterServiceAccountNamespace = managedClusterNamespace
+		Expect(controllers.CreateServiceAccountInManagedCluster(context.TODO(), c, roleRequest)).To(Succeed())
+
+		// Namespace is created if it does not exist
+		Expect(c.Get(context.TODO(), types.NamespacedName{Name: managedClusterNamespace},
+			&corev1.Namespace{})).To(Succeed())
+
+		managedClusterSAName := roles.GetServiceAccountNameInManagedCluster(saNamespace, saName)
+		currentServiceAccount := &corev1.ServiceAccount{}
+		Expect(c.Get(context.TODO(),
+			types.NamespacedName{Namespace: managedClusterNamespace, Name: managedClusterSAName},
+			currentServiceAccount)).To(Succeed())
+		Expect(k8s_utils.IsOwnerReference(currentServiceAccount, roleRequest)).To(BeTrue())
+
+		// Nothing is created in the Sveltos namespace
+		err := c.Get(context.TODO(),
+			types.NamespacedName{Namespace: controllers.GetSveltosNamespace(), Name: managedClusterSAName},
+			&corev1.ServiceAccount{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
+
+	It("createServiceAccountInManagedCluster uses an existing namespace", func() {
+		managedClusterNamespace := randomString()
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: managedClusterNamespace}}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns).Build()
+
+		roleRequest := getRoleRequest([]corev1.ConfigMap{}, []corev1.Secret{}, randomString(), randomString())
+		roleRequest.Spec.ManagedClusterServiceAccountNamespace = managedClusterNamespace
+		Expect(controllers.CreateServiceAccountInManagedCluster(context.TODO(), c, roleRequest)).To(Succeed())
+	})
+
+	It("getServiceAccountToDeploy (pull mode) puts the ServiceAccount in the namespace set in the RoleRequest", func() {
+		c := fake.NewClientBuilder().WithScheme(scheme).Build()
+		controllers.SetManagementClusterAccess(c, nil)
+		DeferCleanup(func() { controllers.SetManagementClusterAccess(nil, nil) })
+
+		roleRequest := getRoleRequest([]corev1.ConfigMap{}, []corev1.Secret{}, randomString(), randomString())
+		Expect(controllers.GetServiceAccountToDeploy(roleRequest).Namespace).To(Equal(controllers.GetSveltosNamespace()))
+
+		roleRequest.Spec.ManagedClusterServiceAccountNamespace = randomString()
+		Expect(controllers.GetServiceAccountToDeploy(roleRequest).Namespace).To(
+			Equal(roleRequest.Spec.ManagedClusterServiceAccountNamespace))
+	})
+
+	It("RoleBinding and ClusterRoleBinding subject is the ServiceAccount in the namespace set in the RoleRequest", func() {
+		saNamespace := randomString()
+		saName := randomString()
+		roleRequest := getRoleRequest([]corev1.ConfigMap{}, []corev1.Secret{}, saNamespace, saName)
+		managedClusterSAName := roles.GetServiceAccountNameInManagedCluster(saNamespace, saName)
+
+		role := &unstructured.Unstructured{}
+		role.SetKind("Role")
+		role.SetNamespace(randomString())
+		role.SetName(randomString())
+		clusterRole := &unstructured.Unstructured{}
+		clusterRole.SetKind("ClusterRole")
+		clusterRole.SetName(randomString())
+
+		// By default, the Sveltos namespace
+		roleBinding := controllers.GetRoleBinding(role, roleRequest)
+		Expect(roleBinding.Subjects).To(HaveLen(1))
+		Expect(roleBinding.Subjects[0].Name).To(Equal(managedClusterSAName))
+		Expect(roleBinding.Subjects[0].Namespace).To(Equal(controllers.GetSveltosNamespace()))
+		clusterRoleBinding := controllers.GetClusterRoleBinding(clusterRole, roleRequest)
+		Expect(clusterRoleBinding.Subjects).To(HaveLen(1))
+		Expect(clusterRoleBinding.Subjects[0].Namespace).To(Equal(controllers.GetSveltosNamespace()))
+
+		roleRequest.Spec.ManagedClusterServiceAccountNamespace = randomString()
+		roleBinding = controllers.GetRoleBinding(role, roleRequest)
+		Expect(roleBinding.Subjects[0].Name).To(Equal(managedClusterSAName))
+		Expect(roleBinding.Subjects[0].Namespace).To(Equal(roleRequest.Spec.ManagedClusterServiceAccountNamespace))
+		clusterRoleBinding = controllers.GetClusterRoleBinding(clusterRole, roleRequest)
+		Expect(clusterRoleBinding.Subjects[0].Namespace).To(Equal(roleRequest.Spec.ManagedClusterServiceAccountNamespace))
+	})
+
+	Context("removeServiceAccountsInManagedCluster", func() {
+		var (
+			roleRequest *libsveltosv1beta1.RoleRequest
+			saName      string
+		)
+
+		BeforeEach(func() {
+			saNamespace := randomString()
+			roleRequest = getRoleRequest([]corev1.ConfigMap{}, []corev1.Secret{}, saNamespace, randomString())
+			saName = roles.GetServiceAccountNameInManagedCluster(saNamespace, roleRequest.Spec.ServiceAccountName)
+		})
+
+		// createServiceAccount creates, in namespace, the ServiceAccount of the RoleRequest
+		createServiceAccount := func(c client.Client, namespace string, owners ...client.Object) {
+			sa := &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: namespace,
+					Name:      saName,
+					Labels:    map[string]string{libsveltosv1beta1.RoleRequestLabel: "ok"},
+				},
+			}
+			for i := range owners {
+				k8s_utils.AddOwnerReference(sa, owners[i])
+			}
+			Expect(c.Create(context.TODO(), sa)).To(Succeed())
+		}
+
+		serviceAccountExists := func(c client.Client, namespace string) bool {
+			err := c.Get(context.TODO(), types.NamespacedName{Namespace: namespace, Name: saName},
+				&corev1.ServiceAccount{})
+			if err != nil {
+				Expect(apierrors.IsNotFound(err)).To(BeTrue())
+				return false
+			}
+			return true
+		}
+
+		It("removes the ServiceAccount left in the previous namespace", func() {
+			c := fake.NewClientBuilder().WithScheme(scheme).Build()
+			oldNamespace := randomString()
+			newNamespace := randomString()
+			createServiceAccount(c, oldNamespace, roleRequest)
+			createServiceAccount(c, newNamespace, roleRequest)
+
+			Expect(controllers.RemoveServiceAccountsInManagedCluster(context.TODO(), c, roleRequest,
+				newNamespace, logger)).To(Succeed())
+
+			Expect(serviceAccountExists(c, oldNamespace)).To(BeFalse())
+			Expect(serviceAccountExists(c, newNamespace)).To(BeTrue())
+		})
+
+		It("removes the ServiceAccount from all namespaces when no namespace is kept", func() {
+			c := fake.NewClientBuilder().WithScheme(scheme).Build()
+			namespace1 := randomString()
+			namespace2 := randomString()
+			createServiceAccount(c, namespace1, roleRequest)
+			createServiceAccount(c, namespace2, roleRequest)
+
+			Expect(controllers.RemoveServiceAccountsInManagedCluster(context.TODO(), c, roleRequest,
+				"", logger)).To(Succeed())
+
+			Expect(serviceAccountExists(c, namespace1)).To(BeFalse())
+			Expect(serviceAccountExists(c, namespace2)).To(BeFalse())
+		})
+
+		It("keeps a ServiceAccount other RoleRequests are using, only removing the owner", func() {
+			c := fake.NewClientBuilder().WithScheme(scheme).Build()
+			namespace := randomString()
+			otherRoleRequest := getRoleRequest([]corev1.ConfigMap{}, []corev1.Secret{},
+				roleRequest.Spec.ServiceAccountNamespace, roleRequest.Spec.ServiceAccountName)
+			createServiceAccount(c, namespace, roleRequest, otherRoleRequest)
+
+			Expect(controllers.RemoveServiceAccountsInManagedCluster(context.TODO(), c, roleRequest,
+				"", logger)).To(Succeed())
+
+			Expect(serviceAccountExists(c, namespace)).To(BeTrue())
+			currentServiceAccount := &corev1.ServiceAccount{}
+			Expect(c.Get(context.TODO(), types.NamespacedName{Namespace: namespace, Name: saName},
+				currentServiceAccount)).To(Succeed())
+			Expect(k8s_utils.IsOwnerReference(currentServiceAccount, roleRequest)).To(BeFalse())
+			Expect(k8s_utils.IsOwnerReference(currentServiceAccount, otherRoleRequest)).To(BeTrue())
+		})
+
+		It("does not touch ServiceAccounts of other RoleRequests or not created by Sveltos", func() {
+			c := fake.NewClientBuilder().WithScheme(scheme).Build()
+			namespace := randomString()
+			otherRoleRequest := getRoleRequest([]corev1.ConfigMap{}, []corev1.Secret{},
+				roleRequest.Spec.ServiceAccountNamespace, roleRequest.Spec.ServiceAccountName)
+			createServiceAccount(c, namespace, otherRoleRequest)
+
+			unlabeled := &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{Namespace: randomString(), Name: saName},
+			}
+			k8s_utils.AddOwnerReference(unlabeled, roleRequest)
+			Expect(c.Create(context.TODO(), unlabeled)).To(Succeed())
+
+			Expect(controllers.RemoveServiceAccountsInManagedCluster(context.TODO(), c, roleRequest,
+				"", logger)).To(Succeed())
+
+			Expect(serviceAccountExists(c, namespace)).To(BeTrue())
+			Expect(serviceAccountExists(c, unlabeled.Namespace)).To(BeTrue())
+		})
 	})
 
 	It("collectReferencedObjects collects all existing referenced resources", func() {

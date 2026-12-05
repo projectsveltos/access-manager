@@ -37,6 +37,7 @@ var (
 	RemoveRoleRequest                   = (*RoleRequestReconciler).removeRoleRequest
 	GetMatchingClusters                 = (*RoleRequestReconciler).getMatchingClusters
 	GetClosestExpirationTime            = (*RoleRequestReconciler).getClosestExpirationTime
+	UndeployFromNotMatchingClusters     = (*RoleRequestReconciler).undeployFromNotMatchingClusters
 )
 
 var (
@@ -70,9 +71,28 @@ var (
 	DeployRoleRequestInCluster     = deployRoleRequestInCluster
 	UndeployRoleRequestFromCluster = undeployRoleRequestFromCluster
 	RoleRequestHash                = roleRequestHash
+	SplitClusterInfoByMatch        = splitClusterInfoByMatch
 )
 
 var (
 	NewRoleRequestHistogram = newRoleRequestHistogram
 	ProgramDuration         = programDuration
+)
+
+var (
+	NewServiceAccountNamespaceRegistry   = newServiceAccountNamespaceRegistry
+	GetServiceAccountNamespaceRegistry   = getServiceAccountNamespaceRegistry
+	ResetServiceAccountNamespaceRegistry = resetServiceAccountNamespaceRegistry
+	RegisterServiceAccountNamespace      = (*serviceAccountNamespaceRegistry).register
+	IsServiceAccountNamespaceRegistered  = (*serviceAccountNamespaceRegistry).isRegistered
+	ReleaseServiceAccountNamespace       = (*serviceAccountNamespaceRegistry).release
+	RebuildServiceAccountNamespaces      = (*serviceAccountNamespaceRegistry).rebuild
+)
+
+var (
+	GetServiceAccountToDeploy                = getServiceAccountToDeploy
+	GetRoleBinding                           = getRoleBinding
+	GetClusterRoleBinding                    = getClusterRoleBinding
+	GetManagedClusterServiceAccountNamespace = getManagedClusterServiceAccountNamespace
+	RemoveServiceAccountsInManagedCluster    = removeServiceAccountsInManagedCluster
 )

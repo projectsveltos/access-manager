@@ -111,6 +111,7 @@ func (r *RoleRequestReconciler) undeployRoleRequest(ctx context.Context, roleReq
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				logger.V(logs.LogInfo).Info(fmt.Sprintf("cluster %s/%s does not exist", c.Namespace, c.Name))
+				releaseServiceAccountNamespace(ctx, r.Client, c, roleRequest.Name)
 				continue
 			}
 			logger.V(logs.LogInfo).Info("failed to get cluster")
@@ -123,7 +124,9 @@ func (r *RoleRequestReconciler) undeployRoleRequest(ctx context.Context, roleReq
 	for i := range clusters {
 		c := clusters[i]
 		err := r.removeRoleRequest(ctx, roleRequestScope, c, f, logger)
-		if err != nil {
+		if err == nil {
+			releaseServiceAccountNamespace(ctx, r.Client, c, roleRequest.Name)
+		} else {
 			failureMessage := err.Error()
 			clusterInfo = append(clusterInfo, libsveltosv1beta1.ClusterInfo{
 				Cluster:        *c,
@@ -146,6 +149,104 @@ func (r *RoleRequestReconciler) undeployRoleRequest(ctx context.Context, roleReq
 	roleRequestScope.SetClusterInfo(clusterInfo)
 
 	return nil
+}
+
+// splitClusterInfoByMatch splits Status.ClusterInfo in the entries for clusters currently matching the
+// RoleRequest and the entries for clusters not matching anymore.
+func splitClusterInfoByMatch(roleRequest *libsveltosv1beta1.RoleRequest,
+) (matching, notMatching []libsveltosv1beta1.ClusterInfo) {
+
+	matchingIDs := make(map[string]bool)
+	for i := range roleRequest.Status.MatchingClusterRefs {
+		matchingIDs[getClusterID(&roleRequest.Status.MatchingClusterRefs[i])] = true
+	}
+
+	matching = make([]libsveltosv1beta1.ClusterInfo, 0)
+	notMatching = make([]libsveltosv1beta1.ClusterInfo, 0)
+	for i := range roleRequest.Status.ClusterInfo {
+		cInfo := roleRequest.Status.ClusterInfo[i]
+		if matchingIDs[getClusterID(&cInfo.Cluster)] {
+			matching = append(matching, cInfo)
+		} else {
+			notMatching = append(notMatching, cInfo)
+		}
+	}
+
+	return matching, notMatching
+}
+
+// undeployFromNotMatchingClusters removes what RoleRequest deployed in the clusters it does not match anymore.
+// It returns the ClusterInfo entries of the clusters where the removal is not completed yet, so they are kept in
+// the status. For any other cluster the entry is not returned (so it is dropped from the status) and the
+// ServiceAccount namespace registered for the cluster is released.
+func (r *RoleRequestReconciler) undeployFromNotMatchingClusters(ctx context.Context,
+	roleRequestScope *scope.RoleRequestScope, notMatching []libsveltosv1beta1.ClusterInfo, f feature,
+	logger logr.Logger) ([]libsveltosv1beta1.ClusterInfo, error) {
+
+	roleRequest := roleRequestScope.RoleRequest
+	removing := make([]libsveltosv1beta1.ClusterInfo, 0)
+
+	for i := range notMatching {
+		cluster := &notMatching[i].Cluster
+		clusterType := clusterproxy.GetClusterType(cluster)
+		l := logger.WithValues("cluster", fmt.Sprintf("%s/%s", cluster.Namespace, cluster.Name))
+
+		l.V(logs.LogDebug).Info("cluster is not matching anymore. Removing RoleRequest")
+		err := r.undeployFromNotMatchingCluster(ctx, roleRequestScope, cluster, f, l)
+		if err != nil {
+			l.V(logs.LogDebug).Info(fmt.Sprintf("removal not completed: %v", err))
+			failureMessage := err.Error()
+			// Hash is cleared so, if the cluster matches again before removal completes, it is deployed again
+			removing = append(removing, libsveltosv1beta1.ClusterInfo{
+				Cluster:        *cluster,
+				Status:         libsveltosv1beta1.SveltosStatusRemoving,
+				Hash:           hashOrPlaceholder(nil),
+				FailureMessage: &failureMessage,
+			})
+			continue
+		}
+
+		r.Deployer.CleanupEntries(cluster.Namespace, cluster.Name, roleRequest.Name, f.id, clusterType, true)
+		releaseServiceAccountNamespace(ctx, r.Client, cluster, roleRequest.Name)
+	}
+
+	if len(removing) != 0 {
+		return removing, fmt.Errorf("still in the process of removing RoleRequest from %d clusters not matching anymore",
+			len(removing))
+	}
+
+	return removing, nil
+}
+
+// undeployFromNotMatchingCluster returns nil only when RoleRequest has been removed from the cluster
+func (r *RoleRequestReconciler) undeployFromNotMatchingCluster(ctx context.Context,
+	roleRequestScope *scope.RoleRequestScope, cluster *corev1.ObjectReference, f feature,
+	logger logr.Logger) error {
+
+	roleRequest := roleRequestScope.RoleRequest
+
+	_, err := clusterproxy.GetCluster(ctx, r.Client, cluster.Namespace, cluster.Name,
+		clusterproxy.GetClusterType(cluster))
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			// Nothing to remove from a cluster that does not exist. Resources in the management cluster
+			// (kubeconfig Secrets) are still removed.
+			return removeRoleRequestSecrets(ctx, r.Client, roleRequest, cluster.Namespace, cluster.Name,
+				clusterproxy.GetClusterType(cluster), logger)
+		}
+		return err
+	}
+
+	// removeRoleRequest does nothing, and reports success, when cluster is paused. A paused cluster is not cleaned up.
+	paused, err := r.isPaused(ctx, cluster, roleRequest)
+	if err != nil {
+		return err
+	}
+	if paused {
+		return errors.New("cluster is paused. RoleRequest cannot be removed")
+	}
+
+	return r.removeRoleRequest(ctx, roleRequestScope, cluster, f, logger)
 }
 
 // roleRequestHash returns the RoleRequest hash. It considers RoleRequest Spec and
@@ -184,6 +285,16 @@ func (r *RoleRequestReconciler) processRoleRequest(ctx context.Context, roleRequ
 		return nil, nil
 	}
 
+	// All RoleRequests for the same tenant admin must use the same ServiceAccount namespace in a cluster
+	registry, err := getServiceAccountNamespaceRegistry(ctx, r.Client)
+	if err != nil {
+		return nil, err
+	}
+	if err = registry.register(cluster, roleRequest); err != nil {
+		logger.V(logs.LogInfo).Info(err.Error())
+		return r.getNamespaceConflictClusterInfo(roleRequest, cluster, err), err
+	}
+
 	// Get RoleRequest Spec hash (at this very precise moment)
 	var currentHash []byte
 	currentHash, err = roleRequestHash(ctx, r.Client, cluster, roleRequestScope.RoleRequest, logger)
@@ -200,6 +311,10 @@ func (r *RoleRequestReconciler) processRoleRequest(ctx context.Context, roleRequ
 		logger.V(logs.LogDebug).Info("cleanup is in progress")
 		return nil, fmt.Errorf("cleanup of %s in cluster still in progress. Wait before redeploying", f.id)
 	}
+
+	// Remove any result of a previous cleanup (the cluster might have stopped matching and matches again).
+	r.Deployer.CleanupEntries(cluster.Namespace, cluster.Name, roleRequest.Name, f.id,
+		clusterproxy.GetClusterType(cluster), true)
 
 	// Get the RoleRequest hash when it was last deployed in this cluster (if ever)
 	hash, _ := r.getRoleRequestInClusterHashAndStatus(roleRequest, cluster)
@@ -236,6 +351,33 @@ func (r *RoleRequestReconciler) processRoleRequest(ctx context.Context, roleRequ
 
 	return r.proceedProcessingRoleRequest(ctx, roleRequestScope, cluster, isPullMode, isConfigSame, timeExpired,
 		currentHash, f, logger)
+}
+
+// hashOrPlaceholder returns hash, or a placeholder when there is none. ClusterInfo.Hash is a required field and
+// the API server rejects both a nil hash (serialized as null) and an empty one. The placeholder is the hash of an
+// empty configuration, so it never equals the hash of a RoleRequest: the cluster is deployed again when needed.
+func hashOrPlaceholder(hash []byte) []byte {
+	if len(hash) != 0 {
+		return hash
+	}
+	placeholder := sha256.Sum256(nil)
+	return placeholder[:]
+}
+
+// getNamespaceConflictClusterInfo returns the ClusterInfo reporting, for this cluster only, that roleRequest
+// cannot be deployed because of a ServiceAccount namespace conflict. Anything already deployed
+// in the cluster is left untouched, so the hash of what was deployed is preserved.
+func (r *RoleRequestReconciler) getNamespaceConflictClusterInfo(roleRequest *libsveltosv1beta1.RoleRequest,
+	cluster *corev1.ObjectReference, conflict error) *libsveltosv1beta1.ClusterInfo {
+
+	hash, _ := r.getRoleRequestInClusterHashAndStatus(roleRequest, cluster)
+	failureMessage := conflict.Error()
+	return &libsveltosv1beta1.ClusterInfo{
+		Cluster:        *cluster,
+		Status:         libsveltosv1beta1.SveltosStatusFailed,
+		Hash:           hashOrPlaceholder(hash),
+		FailureMessage: &failureMessage,
+	}
 }
 
 func (r *RoleRequestReconciler) proceedProcessingRoleRequest(ctx context.Context, roleRequestScope *scope.RoleRequestScope,
@@ -591,6 +733,15 @@ func deployRoleRequestInCluster(ctx context.Context, c client.Client,
 		return nil
 	}
 
+	// The RoleRequest could have changed after this job was queued. Make sure the ServiceAccount namespace
+	// it asks for is the one registered for this cluster, otherwise a second ServiceAccount for the same
+	// tenant admin would be created.
+	err = verifyServiceAccountNamespaceIsRegistered(ctx, c, clusterNamespace, clusterName, clusterType, roleRequest)
+	if err != nil {
+		logger.V(logs.LogInfo).Info(err.Error())
+		return err
+	}
+
 	isPullMode, err := clusterproxy.IsClusterInPullMode(ctx, c, clusterNamespace, clusterName, clusterType, logger)
 	if err != nil {
 		return err
@@ -795,31 +946,18 @@ func proceedDeployingRoleRequestInCluster(ctx context.Context, c client.Client,
 		deployedResources = append(deployedResources, tmpDeployedResources...)
 	}
 
+	// The RoleRequest namespace for the ServiceAccount might have changed. Now that the ServiceAccount is
+	// created in the new namespace, bindings point to it and a token has been taken, remove the ServiceAccount
+	// left in any other namespace.
+	err = removeServiceAccountsInManagedCluster(ctx, remoteClient, roleRequest,
+		getManagedClusterServiceAccountNamespace(roleRequest), logger)
+	if err != nil {
+		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to remove stale ServiceAccount: %v", err))
+		return err
+	}
+
 	// Clean stale resources
 	return cleanStaleResources(ctx, remoteClient, roleRequest, deployedResources, logger)
-}
-
-func removeServiceAccount(ctx context.Context, remoteClient client.Client, roleRequest *libsveltosv1beta1.RoleRequest,
-	logger logr.Logger) error {
-
-	// Generate the name of the corresponding ServiceAccount in the managed cluster
-	saName := roles.GetServiceAccountNameInManagedCluster(roleRequest.Spec.ServiceAccountNamespace, roleRequest.Spec.ServiceAccountName)
-	serviceAccount := &corev1.ServiceAccount{}
-	err := remoteClient.Get(ctx, client.ObjectKey{Namespace: getSveltosNamespace(), Name: saName},
-		serviceAccount)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			logger.V(logs.LogDebug).Info("serviceaccount not found")
-			return nil
-		}
-	}
-
-	if k8s_utils.IsOnlyOwnerReference(serviceAccount, roleRequest) {
-		return remoteClient.Delete(ctx, serviceAccount)
-	}
-
-	k8s_utils.RemoveOwnerReference(serviceAccount, roleRequest)
-	return remoteClient.Update(ctx, serviceAccount)
 }
 
 func cleanStaleResources(ctx context.Context, remoteClient client.Client, roleRequest *libsveltosv1beta1.RoleRequest,
@@ -1037,7 +1175,7 @@ func undeployRoleRequestFromCluster(ctx context.Context, c client.Client,
 	}
 
 	// remove serviceaccount
-	err = removeServiceAccount(ctx, remoteClient, roleRequest, logger)
+	err = removeServiceAccountsInManagedCluster(ctx, remoteClient, roleRequest, "", logger)
 	if err != nil {
 		return err
 	}
