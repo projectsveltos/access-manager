@@ -155,6 +155,7 @@ var _ = Describe("Deployer", func() {
 		Expect(testEnv.Create(context.TODO(), roleRequest)).To(Succeed())
 		waitForObject(context.TODO(), testEnv.Client, roleRequest)
 
+		registerServiceAccountNamespace(roleRequest, &sveltosCluster)
 		Expect(controllers.DeployRoleRequestInCluster(context.TODO(), testEnv.Client,
 			sveltosCluster.Namespace, sveltosCluster.Name, roleRequest.Name, libsveltosv1beta1.FeatureRoleRequest,
 			libsveltosv1beta1.ClusterTypeSveltos, deployer.Options{}, logger)).To(Succeed())
@@ -253,6 +254,7 @@ var _ = Describe("Deployer", func() {
 		Expect(testEnv.Create(context.TODO(), roleRequest)).To(Succeed())
 		waitForObject(context.TODO(), testEnv.Client, roleRequest)
 
+		registerServiceAccountNamespace(roleRequest, &sveltosCluster)
 		Expect(controllers.DeployRoleRequestInCluster(context.TODO(), testEnv.Client, sveltosCluster.Namespace,
 			sveltosCluster.Name, roleRequest.Name, libsveltosv1beta1.FeatureRoleRequest,
 			libsveltosv1beta1.ClusterTypeSveltos, deployer.Options{}, logger)).To(Succeed())
@@ -330,6 +332,7 @@ var _ = Describe("Deployer", func() {
 		}, timeout, pollingInterval).Should(BeTrue())
 
 		// Verify stale resources are gone
+		registerServiceAccountNamespace(roleRequest, &sveltosCluster)
 		Expect(controllers.DeployRoleRequestInCluster(context.TODO(), testEnv.Client, sveltosCluster.Namespace,
 			sveltosCluster.Name, roleRequest.Name, libsveltosv1beta1.FeatureRoleRequest,
 			libsveltosv1beta1.ClusterTypeSveltos, deployer.Options{}, logger)).To(Succeed())
@@ -462,6 +465,7 @@ var _ = Describe("Deployer", func() {
 		Expect(testEnv.List(context.TODO(), secretList, listOptions...)).To(Succeed())
 		numberOfSecrets := len(secretList.Items)
 
+		registerServiceAccountNamespace(roleRequest, &sveltosCluster)
 		Expect(controllers.DeployRoleRequestInCluster(context.TODO(), testEnv.Client, sveltosCluster.Namespace,
 			sveltosCluster.Name, roleRequest.Name, libsveltosv1beta1.FeatureRoleRequest,
 			libsveltosv1beta1.ClusterTypeSveltos, deployer.Options{}, logger)).To(Succeed())
@@ -570,6 +574,132 @@ var _ = Describe("Deployer", func() {
 		Expect(err).To(BeNil())
 		Expect(clusterInfo).ToNot(BeNil())
 		Expect(clusterInfo.Status).To(Equal(libsveltosv1beta1.SveltosStatusProvisioning))
+	})
+
+	It("processRoleRequest reports a ServiceAccount namespace conflict for the cluster where it happens only", func() {
+		dep := fakedeployer.GetClient(context.TODO(), logger, testEnv.Client)
+		Expect(dep.RegisterFeatureID(libsveltosv1beta1.FeatureRoleRequest)).To(Succeed())
+		roleRequestReconciler := getRoleRequestReconciler(testEnv.Client, dep)
+
+		cluster1 := libsveltosv1beta1.SveltosCluster{
+			ObjectMeta: metav1.ObjectMeta{Namespace: randomString(), Name: randomString()},
+		}
+		prepareForTesting(&cluster1)
+		cluster2 := libsveltosv1beta1.SveltosCluster{
+			ObjectMeta: metav1.ObjectMeta{Namespace: randomString(), Name: randomString()},
+		}
+		prepareForTesting(&cluster2)
+
+		// Same tenant admin, two different namespaces
+		saNamespace := randomString()
+		saName := randomString()
+		holder := getRoleRequest(nil, nil, saNamespace, saName)
+		holder.Spec.ManagedClusterServiceAccountNamespace = randomString()
+		other := getRoleRequest(nil, nil, saNamespace, saName)
+		other.Spec.ManagedClusterServiceAccountNamespace = randomString()
+
+		f := controllers.GetHandlersForFeature(libsveltosv1beta1.FeatureRoleRequest)
+
+		// holder is the first one deployed in cluster1
+		clusterInfo, err := controllers.ProcessRoleRequest(roleRequestReconciler, context.TODO(),
+			getRoleRequestScope(testEnv.Client, logger, holder), getClusterRef(&cluster1), f, logger)
+		Expect(err).To(BeNil())
+		Expect(clusterInfo).ToNot(BeNil())
+		Expect(clusterInfo.Status).To(Equal(libsveltosv1beta1.SveltosStatusProvisioning))
+
+		// other asks for a different namespace in cluster1: reported in cluster1 ClusterInfo
+		clusterInfo, err = controllers.ProcessRoleRequest(roleRequestReconciler, context.TODO(),
+			getRoleRequestScope(testEnv.Client, logger, other), getClusterRef(&cluster1), f, logger)
+		Expect(err).ToNot(BeNil())
+		Expect(clusterInfo).ToNot(BeNil())
+		Expect(clusterInfo.Cluster.Name).To(Equal(cluster1.Name))
+		Expect(clusterInfo.Status).To(Equal(libsveltosv1beta1.SveltosStatusFailed))
+		Expect(clusterInfo.FailureMessage).ToNot(BeNil())
+		Expect(*clusterInfo.FailureMessage).To(ContainSubstring(holder.Name))
+		expectClusterInfoAccepted(clusterInfo)
+
+		// but other is fine in cluster2, where nobody uses the ServiceAccount
+		clusterInfo, err = controllers.ProcessRoleRequest(roleRequestReconciler, context.TODO(),
+			getRoleRequestScope(testEnv.Client, logger, other), getClusterRef(&cluster2), f, logger)
+		Expect(err).To(BeNil())
+		Expect(clusterInfo).ToNot(BeNil())
+		Expect(clusterInfo.Status).To(Equal(libsveltosv1beta1.SveltosStatusProvisioning))
+	})
+
+	It("deployRoleRequestInCluster refuses a RoleRequest not registered with its ServiceAccount namespace", func() {
+		sveltosCluster := libsveltosv1beta1.SveltosCluster{
+			ObjectMeta: metav1.ObjectMeta{Namespace: randomString(), Name: randomString()},
+		}
+		prepareForTesting(&sveltosCluster)
+
+		roleRequest := getRoleRequest(nil, nil, randomString(), randomString())
+		roleRequest.Spec.ManagedClusterServiceAccountNamespace = randomString()
+		Expect(testEnv.Create(context.TODO(), roleRequest)).To(Succeed())
+		waitForObject(context.TODO(), testEnv.Client, roleRequest)
+
+		err := controllers.DeployRoleRequestInCluster(context.TODO(), testEnv.Client,
+			sveltosCluster.Namespace, sveltosCluster.Name, roleRequest.Name, libsveltosv1beta1.FeatureRoleRequest,
+			libsveltosv1beta1.ClusterTypeSveltos, deployer.Options{}, logger)
+		Expect(err).ToNot(BeNil())
+		Expect(err.Error()).To(ContainSubstring("not registered"))
+
+		// Nothing was created
+		err = testEnv.Get(context.TODO(), types.NamespacedName{Name: roleRequest.Spec.ManagedClusterServiceAccountNamespace},
+			&corev1.Namespace{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
+
+	It("deployRoleRequestInCluster moves the ServiceAccount when the namespace set in the RoleRequest changes", func() {
+		sveltosCluster := libsveltosv1beta1.SveltosCluster{
+			ObjectMeta: metav1.ObjectMeta{Namespace: randomString(), Name: randomString()},
+		}
+		prepareForTesting(&sveltosCluster)
+
+		saNamespace := randomString()
+		saName := randomString()
+		managedClusterSAName := roles.GetServiceAccountNameInManagedCluster(saNamespace, saName)
+		oldNamespace := randomString()
+		newNamespace := randomString()
+
+		roleRequest := getRoleRequest(nil, nil, saNamespace, saName)
+		roleRequest.Spec.ManagedClusterServiceAccountNamespace = oldNamespace
+		Expect(testEnv.Create(context.TODO(), roleRequest)).To(Succeed())
+		waitForObject(context.TODO(), testEnv.Client, roleRequest)
+
+		registerServiceAccountNamespace(roleRequest, &sveltosCluster)
+		Expect(controllers.DeployRoleRequestInCluster(context.TODO(), testEnv.Client,
+			sveltosCluster.Namespace, sveltosCluster.Name, roleRequest.Name, libsveltosv1beta1.FeatureRoleRequest,
+			libsveltosv1beta1.ClusterTypeSveltos, deployer.Options{}, logger)).To(Succeed())
+
+		serviceAccountExists := func(namespace string) bool {
+			err := testEnv.Get(context.TODO(), types.NamespacedName{Namespace: namespace, Name: managedClusterSAName},
+				&corev1.ServiceAccount{})
+			return err == nil
+		}
+		Eventually(func() bool { return serviceAccountExists(oldNamespace) }, timeout, pollingInterval).Should(BeTrue())
+
+		// Change the namespace. Being the only RoleRequest for this tenant admin, it is allowed.
+		Expect(testEnv.Get(context.TODO(), types.NamespacedName{Name: roleRequest.Name}, roleRequest)).To(Succeed())
+		roleRequest.Spec.ManagedClusterServiceAccountNamespace = newNamespace
+		Expect(testEnv.Update(context.TODO(), roleRequest)).To(Succeed())
+
+		// The deploy job reads the RoleRequest from the cache: wait for the cache to have the change
+		Eventually(func() string {
+			currentRoleRequest := &libsveltosv1beta1.RoleRequest{}
+			err := testEnv.Get(context.TODO(), types.NamespacedName{Name: roleRequest.Name}, currentRoleRequest)
+			if err != nil {
+				return ""
+			}
+			return currentRoleRequest.Spec.ManagedClusterServiceAccountNamespace
+		}, timeout, pollingInterval).Should(Equal(newNamespace))
+
+		registerServiceAccountNamespace(roleRequest, &sveltosCluster)
+		Expect(controllers.DeployRoleRequestInCluster(context.TODO(), testEnv.Client,
+			sveltosCluster.Namespace, sveltosCluster.Name, roleRequest.Name, libsveltosv1beta1.FeatureRoleRequest,
+			libsveltosv1beta1.ClusterTypeSveltos, deployer.Options{}, logger)).To(Succeed())
+
+		Eventually(func() bool { return serviceAccountExists(newNamespace) }, timeout, pollingInterval).Should(BeTrue())
+		Eventually(func() bool { return serviceAccountExists(oldNamespace) }, timeout, pollingInterval).Should(BeFalse())
 	})
 
 	It("removeRoleRequest queue job to remove RoleRequest from Cluster", func() {

@@ -255,8 +255,21 @@ func (r *RoleRequestReconciler) reconcileNormal(
 	r.updateMaps(roleRequestScope)
 
 	f := getHandlersForFeature(libsveltosv1beta1.FeatureRoleRequest)
-	if err = r.deployRoleRequest(ctx, roleRequestScope, f, logger); err != nil {
-		logger.V(logs.LogInfo).Error(err, "failed to deploy")
+
+	// Clusters not matching anymore are cleaned up. Only matching clusters are deployed to.
+	matching, notMatching := splitClusterInfoByMatch(roleRequestScope.RoleRequest)
+	roleRequestScope.SetClusterInfo(matching)
+	removing, removeErr := r.undeployFromNotMatchingClusters(ctx, roleRequestScope, notMatching, f, logger)
+	deployErr := r.deployRoleRequest(ctx, roleRequestScope, f, logger)
+	// Entries for clusters still being cleaned up are kept in the status until the removal completes
+	roleRequestScope.SetClusterInfo(append(roleRequestScope.RoleRequest.Status.ClusterInfo, removing...))
+
+	if removeErr != nil {
+		logger.V(logs.LogInfo).Error(removeErr, "failed to remove from clusters not matching anymore")
+		return reconcile.Result{RequeueAfter: normalRequeueAfter}, nil
+	}
+	if deployErr != nil {
+		logger.V(logs.LogInfo).Error(deployErr, "failed to deploy")
 		return reconcile.Result{RequeueAfter: normalRequeueAfter}, nil
 	}
 
