@@ -235,6 +235,21 @@ func getKindWorkloadClusterKubeconfig() (client.Client, error) {
 	return client.New(restConfig, client.Options{Scheme: scheme})
 }
 
+// verifySveltosNamespaceInWorkloadCluster makes sure the Sveltos namespace exists in the workload cluster.
+// A RoleRequest never creates the namespace of the ServiceAccount it creates: in a real cluster the Sveltos
+// namespace is there because the Sveltos agents run in it. No agent runs in this workload cluster.
+func verifySveltosNamespaceInWorkloadCluster() {
+	workloadClient, err := getKindWorkloadClusterKubeconfig()
+	Expect(err).To(BeNil())
+
+	Byf("Make sure namespace %s exists in the workload cluster", sveltosNamespace)
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: sveltosNamespace}}
+	err = workloadClient.Create(context.TODO(), ns)
+	if err != nil {
+		Expect(apierrors.IsAlreadyExists(err)).To(BeTrue(), err.Error())
+	}
+}
+
 // getServiceAccountNameInManagedCluster returns the name of the ServiceAccount in the managed
 // cluster.
 // namespace, name are the namespace and name of the ServiceAccount in the management cluster

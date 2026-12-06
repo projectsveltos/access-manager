@@ -82,14 +82,14 @@ func getManagedClusterServiceAccountNamespace(roleRequest *libsveltosv1beta1.Rol
 }
 
 // createServiceAccountInManagedCluster create a ServiceAccount with passed in name in the namespace
-// the RoleRequest asks for (by default the projectsveltos namespace). The namespace is created if
-// it does not exist.
+// the RoleRequest asks for (by default the projectsveltos namespace). The namespace is never created:
+// it must already exist. If it does not, an error is returned and the RoleRequest is retried.
 func createServiceAccountInManagedCluster(ctx context.Context, remoteClient client.Client,
 	roleRequest *libsveltosv1beta1.RoleRequest) error {
 
 	saNamespace := getManagedClusterServiceAccountNamespace(roleRequest)
 
-	err := createNamespaceInManagedCluster(ctx, remoteClient, saNamespace)
+	err := verifyNamespaceExistsInManagedCluster(ctx, remoteClient, saNamespace)
 	if err != nil {
 		return err
 	}
@@ -363,6 +363,22 @@ func isTimeExpired(ctx context.Context, c client.Client, roleRequest *libsveltos
 	// Get the current time.
 	now := time.Now()
 	return now.After(expirationTime.Time), nil
+}
+
+// verifyNamespaceExistsInManagedCluster returns an error if the namespace does not exist.
+// The namespace is not created.
+func verifyNamespaceExistsInManagedCluster(ctx context.Context, remoteClient client.Client,
+	namespaceName string) error {
+
+	err := remoteClient.Get(ctx, client.ObjectKey{Name: namespaceName}, &corev1.Namespace{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("namespace %s does not exist in the managed cluster: it must exist for the "+
+				"ServiceAccount to be created", namespaceName)
+		}
+		return err
+	}
+	return nil
 }
 
 // createNamespaceInManagedCluster creates a namespace if it does not exist already
