@@ -353,6 +353,32 @@ func (r *RoleRequestReconciler) processRoleRequest(ctx context.Context, roleRequ
 		currentHash, f, logger)
 }
 
+// getFailedClusterInfo returns the ClusterInfo of a cluster where RoleRequest failed to be deployed, with the
+// failure message previously reported
+func (r *RoleRequestReconciler) getFailedClusterInfo(roleRequest *libsveltosv1beta1.RoleRequest,
+	cluster *corev1.ObjectReference, hash []byte) *libsveltosv1beta1.ClusterInfo {
+
+	var failureMessage *string
+	for i := range roleRequest.Status.ClusterInfo {
+		cInfo := &roleRequest.Status.ClusterInfo[i]
+		if cInfo.Cluster.Namespace == cluster.Namespace &&
+			cInfo.Cluster.Name == cluster.Name &&
+			cInfo.Cluster.APIVersion == cluster.APIVersion &&
+			cInfo.Cluster.Kind == cluster.Kind {
+
+			failureMessage = cInfo.FailureMessage
+			break
+		}
+	}
+
+	return &libsveltosv1beta1.ClusterInfo{
+		Cluster:        *cluster,
+		Status:         libsveltosv1beta1.SveltosStatusFailed,
+		Hash:           hash,
+		FailureMessage: failureMessage,
+	}
+}
+
 // hashOrPlaceholder returns hash, or a placeholder when there is none. ClusterInfo.Hash is a required field and
 // the API server rejects both a nil hash (serialized as null) and an empty one. The placeholder is the hash of an
 // empty configuration, so it never equals the hash of a RoleRequest: the cluster is deployed again when needed.
@@ -392,8 +418,11 @@ func (r *RoleRequestReconciler) proceedProcessingRoleRequest(ctx context.Context
 
 	needToRedeploy := !isConfigSame || timeExpired
 
-	if !needToRedeploy {
-		logger.V(logs.LogDebug).Info("roleRequest has not changed and timer has not expired ")
+	// A result is looked at whenever RoleRequest has not changed, even if the token is expired: until a deployment
+	// succeeds there is no token, so it always looks expired. Ignoring the result would hide a failed deployment
+	// (a missing namespace for instance) behind a status that stays Provisioning.
+	if isConfigSame {
+		logger.V(logs.LogDebug).Info("roleRequest has not changed. Looking for the result of the deployment")
 		result = r.Deployer.GetResult(ctx, cluster.Namespace, cluster.Name, roleRequest.Name, f.id,
 			clusterproxy.GetClusterType(cluster), false)
 		deployerStatus = r.convertResultStatus(result)
@@ -425,7 +454,15 @@ func (r *RoleRequestReconciler) proceedProcessingRoleRequest(ctx context.Context
 			return clusterInfo, nil
 		}
 		if *deployerStatus == libsveltosv1beta1.SveltosStatusProvisioning {
+			if currentStatus != nil && *currentStatus == libsveltosv1beta1.SveltosStatusFailed {
+				// Deployed again after a failure: keep reporting why it failed until the new attempt has a result
+				clusterInfo = r.getFailedClusterInfo(roleRequest, cluster, currentHash)
+			}
 			return clusterInfo, fmt.Errorf("roleRequest is still being provisioned")
+		}
+		if *deployerStatus == libsveltosv1beta1.SveltosStatusFailed {
+			// Report why it failed. It is deployed again at the next reconciliation.
+			return clusterInfo, fmt.Errorf("roleRequest failed to be deployed: %s", errorMessage)
 		}
 	} else if !needToRedeploy && currentStatus != nil && *currentStatus == libsveltosv1beta1.SveltosStatusProvisioned {
 		logger.V(logs.LogDebug).Info("already deployed")
@@ -441,6 +478,12 @@ func (r *RoleRequestReconciler) proceedProcessingRoleRequest(ctx context.Context
 		if err := r.Deployer.Deploy(ctx, cluster.Namespace, cluster.Name, roleRequest.Name, f.id,
 			clusterproxy.GetClusterType(cluster), false, f.deploy, programDuration, deployer.Options{}); err != nil {
 			return nil, err
+		}
+
+		// Deploying again what already failed, with nothing changed: keep reporting why it failed until the
+		// new attempt has a result. Reporting Provisioning would hide the failure message between two attempts.
+		if isConfigSame && currentStatus != nil && *currentStatus == libsveltosv1beta1.SveltosStatusFailed {
+			return r.getFailedClusterInfo(roleRequest, cluster, currentHash), nil
 		}
 	}
 

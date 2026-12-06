@@ -19,6 +19,7 @@ package controllers_test
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -571,6 +572,118 @@ var _ = Describe("Deployer", func() {
 		f := controllers.GetHandlersForFeature(libsveltosv1beta1.FeatureRoleRequest)
 		clusterInfo, err := controllers.ProcessRoleRequest(roleRequestReconciler, context.TODO(),
 			roleRequestScope, getClusterRef(&sveltosCluster), f, logger)
+		Expect(err).To(BeNil())
+		Expect(clusterInfo).ToNot(BeNil())
+		Expect(clusterInfo.Status).To(Equal(libsveltosv1beta1.SveltosStatusProvisioning))
+	})
+
+	It("processRoleRequest reports why the deployment failed and keeps reporting it while it is retried", func() {
+		dep := fakedeployer.GetClient(context.TODO(), logger, testEnv.Client)
+		Expect(dep.RegisterFeatureID(libsveltosv1beta1.FeatureRoleRequest)).To(Succeed())
+		roleRequestReconciler := getRoleRequestReconciler(testEnv.Client, dep)
+
+		sveltosCluster := libsveltosv1beta1.SveltosCluster{
+			ObjectMeta: metav1.ObjectMeta{Namespace: randomString(), Name: randomString()},
+		}
+		prepareForTesting(&sveltosCluster)
+		clusterRef := getClusterRef(&sveltosCluster)
+
+		roleRequest := getRoleRequest(nil, nil, randomString(), randomString())
+		roleRequestScope := getRoleRequestScope(testEnv.Client, logger, roleRequest)
+		f := controllers.GetHandlersForFeature(libsveltosv1beta1.FeatureRoleRequest)
+
+		// Queued: nothing to report yet
+		clusterInfo, err := controllers.ProcessRoleRequest(roleRequestReconciler, context.TODO(),
+			roleRequestScope, clusterRef, f, logger)
+		Expect(err).To(BeNil())
+		Expect(clusterInfo).ToNot(BeNil())
+		Expect(clusterInfo.Status).To(Equal(libsveltosv1beta1.SveltosStatusProvisioning))
+		roleRequest.Status.ClusterInfo = []libsveltosv1beta1.ClusterInfo{*clusterInfo}
+
+		// The job failed
+		dep.StoreResult(sveltosCluster.Namespace, sveltosCluster.Name, roleRequest.Name,
+			libsveltosv1beta1.FeatureRoleRequest, libsveltosv1beta1.ClusterTypeSveltos, false,
+			errors.New("namespace foo does not exist in the managed cluster"))
+
+		clusterInfo, err = controllers.ProcessRoleRequest(roleRequestReconciler, context.TODO(),
+			roleRequestScope, clusterRef, f, logger)
+		Expect(err).ToNot(BeNil())
+		Expect(clusterInfo).ToNot(BeNil())
+		Expect(clusterInfo.Status).To(Equal(libsveltosv1beta1.SveltosStatusFailed))
+		Expect(clusterInfo.FailureMessage).ToNot(BeNil())
+		Expect(*clusterInfo.FailureMessage).To(ContainSubstring("namespace foo does not exist"))
+		expectClusterInfoAccepted(clusterInfo)
+		roleRequest.Status.ClusterInfo = []libsveltosv1beta1.ClusterInfo{*clusterInfo}
+
+		// Deployed again, nothing changed and the attempt is not over: still Failed, with the same message
+		dep.CleanupEntries(sveltosCluster.Namespace, sveltosCluster.Name, roleRequest.Name,
+			libsveltosv1beta1.FeatureRoleRequest, libsveltosv1beta1.ClusterTypeSveltos, false)
+		clusterInfo, err = controllers.ProcessRoleRequest(roleRequestReconciler, context.TODO(),
+			roleRequestScope, clusterRef, f, logger)
+		Expect(err).ToNot(BeNil())
+		Expect(clusterInfo).ToNot(BeNil())
+		Expect(clusterInfo.Status).To(Equal(libsveltosv1beta1.SveltosStatusFailed))
+		Expect(clusterInfo.FailureMessage).ToNot(BeNil())
+		Expect(*clusterInfo.FailureMessage).To(ContainSubstring("namespace foo does not exist"))
+		expectClusterInfoAccepted(clusterInfo)
+		roleRequest.Status.ClusterInfo = []libsveltosv1beta1.ClusterInfo{*clusterInfo}
+
+		// The retry succeeded
+		dep.StoreResult(sveltosCluster.Namespace, sveltosCluster.Name, roleRequest.Name,
+			libsveltosv1beta1.FeatureRoleRequest, libsveltosv1beta1.ClusterTypeSveltos, false, nil)
+
+		clusterInfo, err = controllers.ProcessRoleRequest(roleRequestReconciler, context.TODO(),
+			roleRequestScope, clusterRef, f, logger)
+		Expect(err).To(BeNil())
+		Expect(clusterInfo).ToNot(BeNil())
+		Expect(clusterInfo.Status).To(Equal(libsveltosv1beta1.SveltosStatusProvisioned))
+	})
+
+	It("processRoleRequest keeps reporting why the deployment failed when it queues it again", func() {
+		dep := fakedeployer.GetClient(context.TODO(), logger, testEnv.Client)
+		Expect(dep.RegisterFeatureID(libsveltosv1beta1.FeatureRoleRequest)).To(Succeed())
+		roleRequestReconciler := getRoleRequestReconciler(testEnv.Client, dep)
+
+		sveltosCluster := libsveltosv1beta1.SveltosCluster{
+			ObjectMeta: metav1.ObjectMeta{Namespace: randomString(), Name: randomString()},
+		}
+		prepareForTesting(&sveltosCluster)
+		clusterRef := getClusterRef(&sveltosCluster)
+
+		roleRequest := getRoleRequest(nil, nil, randomString(), randomString())
+		hash, err := controllers.RoleRequestHash(context.TODO(), testEnv.Client, clusterRef, roleRequest, logger)
+		Expect(err).To(BeNil())
+
+		// The result of the failed attempt has been read already: nothing is queued nor available
+		failureMessage := "namespace foo does not exist in the managed cluster"
+		roleRequest.Status.ClusterInfo = []libsveltosv1beta1.ClusterInfo{
+			{
+				Cluster:        *clusterRef,
+				Status:         libsveltosv1beta1.SveltosStatusFailed,
+				Hash:           hash,
+				FailureMessage: &failureMessage,
+			},
+		}
+		roleRequestScope := getRoleRequestScope(testEnv.Client, logger, roleRequest)
+
+		f := controllers.GetHandlersForFeature(libsveltosv1beta1.FeatureRoleRequest)
+		clusterInfo, err := controllers.ProcessRoleRequest(roleRequestReconciler, context.TODO(),
+			roleRequestScope, clusterRef, f, logger)
+		Expect(err).To(BeNil())
+		Expect(clusterInfo).ToNot(BeNil())
+		Expect(clusterInfo.Status).To(Equal(libsveltosv1beta1.SveltosStatusFailed))
+		Expect(clusterInfo.FailureMessage).ToNot(BeNil())
+		Expect(*clusterInfo.FailureMessage).To(Equal(failureMessage))
+		Expect(clusterInfo.Hash).To(Equal(hash))
+
+		// The deployment was queued again
+		Expect(dep.IsInProgress(sveltosCluster.Namespace, sveltosCluster.Name, roleRequest.Name,
+			libsveltosv1beta1.FeatureRoleRequest, libsveltosv1beta1.ClusterTypeSveltos, false)).To(BeTrue())
+
+		// A change to the RoleRequest is reported as Provisioning, not as a failure
+		roleRequest.Spec.ManagedClusterServiceAccountNamespace = randomString()
+		clusterInfo, err = controllers.ProcessRoleRequest(roleRequestReconciler, context.TODO(),
+			roleRequestScope, clusterRef, f, logger)
 		Expect(err).To(BeNil())
 		Expect(clusterInfo).ToNot(BeNil())
 		Expect(clusterInfo.Status).To(Equal(libsveltosv1beta1.SveltosStatusProvisioning))
