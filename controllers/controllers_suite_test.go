@@ -118,6 +118,11 @@ var _ = BeforeSuite(func() {
 	sveltosNamespace = randomString()
 	controllers.SetSveltosNamespace(sveltosNamespace)
 
+	// RoleRequest never creates the namespace of the ServiceAccount: the Sveltos one must exist
+	sveltosNs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: sveltosNamespace}}
+	Expect(testEnv.Create(ctx, sveltosNs)).To(Succeed())
+	waitForObject(context.TODO(), testEnv.Client, sveltosNs)
+
 	accessRequestCRD, err := k8s_utils.GetUnstructured(crd.GetAccessRequestCRDYAML())
 	Expect(err).To(BeNil())
 	Expect(testEnv.Create(ctx, accessRequestCRD)).To(Succeed())

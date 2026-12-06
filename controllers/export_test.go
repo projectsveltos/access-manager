@@ -52,6 +52,7 @@ var (
 var (
 	CreateServiceAccountInManagedCluster     = createServiceAccountInManagedCluster
 	CreateNamespaceInManagedCluster          = createNamespaceInManagedCluster
+	VerifyNamespaceExistsInManagedCluster    = verifyNamespaceExistsInManagedCluster
 	CollectReferencedObjects                 = collectReferencedObjects
 	GetConfigMap                             = getConfigMap
 	GetSecret                                = getSecret

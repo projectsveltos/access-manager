@@ -67,7 +67,7 @@ var _ = Describe("Deployer utils", func() {
 	It("createServiceAccountInManagedCluster creates ServiceAccount", func() {
 		ns := &corev1.Namespace{
 			ObjectMeta: metav1.ObjectMeta{
-				Namespace: controllers.GetSveltosNamespace(),
+				Name: controllers.GetSveltosNamespace(),
 			},
 		}
 		initObjects := []client.Object{ns}
@@ -106,18 +106,15 @@ var _ = Describe("Deployer utils", func() {
 	})
 
 	It("createServiceAccountInManagedCluster creates ServiceAccount in the namespace set in the RoleRequest", func() {
-		c := fake.NewClientBuilder().WithScheme(scheme).Build()
+		managedClusterNamespace := randomString()
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: managedClusterNamespace}}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns).Build()
 
 		saNamespace := randomString()
 		saName := randomString()
-		managedClusterNamespace := randomString()
 		roleRequest := getRoleRequest([]corev1.ConfigMap{}, []corev1.Secret{}, saNamespace, saName)
 		roleRequest.Spec.ManagedClusterServiceAccountNamespace = managedClusterNamespace
 		Expect(controllers.CreateServiceAccountInManagedCluster(context.TODO(), c, roleRequest)).To(Succeed())
-
-		// Namespace is created if it does not exist
-		Expect(c.Get(context.TODO(), types.NamespacedName{Name: managedClusterNamespace},
-			&corev1.Namespace{})).To(Succeed())
 
 		managedClusterSAName := roles.GetServiceAccountNameInManagedCluster(saNamespace, saName)
 		currentServiceAccount := &corev1.ServiceAccount{}
@@ -131,6 +128,56 @@ var _ = Describe("Deployer utils", func() {
 			types.NamespacedName{Namespace: controllers.GetSveltosNamespace(), Name: managedClusterSAName},
 			&corev1.ServiceAccount{})
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
+
+	It("createServiceAccountInManagedCluster fails if the namespace set in the RoleRequest does not exist", func() {
+		c := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+		saNamespace := randomString()
+		saName := randomString()
+		managedClusterNamespace := randomString()
+		roleRequest := getRoleRequest([]corev1.ConfigMap{}, []corev1.Secret{}, saNamespace, saName)
+		roleRequest.Spec.ManagedClusterServiceAccountNamespace = managedClusterNamespace
+
+		err := controllers.CreateServiceAccountInManagedCluster(context.TODO(), c, roleRequest)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring(managedClusterNamespace))
+
+		// The namespace is not created
+		err = c.Get(context.TODO(), types.NamespacedName{Name: managedClusterNamespace}, &corev1.Namespace{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		// The ServiceAccount is not created
+		managedClusterSAName := roles.GetServiceAccountNameInManagedCluster(saNamespace, saName)
+		err = c.Get(context.TODO(),
+			types.NamespacedName{Namespace: managedClusterNamespace, Name: managedClusterSAName},
+			&corev1.ServiceAccount{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		// Once the namespace exists the ServiceAccount is created
+		Expect(c.Create(context.TODO(),
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: managedClusterNamespace}})).To(Succeed())
+		Expect(controllers.CreateServiceAccountInManagedCluster(context.TODO(), c, roleRequest)).To(Succeed())
+	})
+
+	It("createServiceAccountInManagedCluster fails if the Sveltos namespace does not exist", func() {
+		c := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+		roleRequest := getRoleRequest([]corev1.ConfigMap{}, []corev1.Secret{}, randomString(), randomString())
+		err := controllers.CreateServiceAccountInManagedCluster(context.TODO(), c, roleRequest)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring(controllers.GetSveltosNamespace()))
+	})
+
+	It("verifyNamespaceExistsInManagedCluster does not create the namespace", func() {
+		name := randomString()
+		c := fake.NewClientBuilder().WithScheme(scheme).Build()
+		Expect(controllers.VerifyNamespaceExistsInManagedCluster(context.TODO(), c, name)).ToNot(Succeed())
+		err := c.Get(context.TODO(), types.NamespacedName{Name: name}, &corev1.Namespace{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		Expect(c.Create(context.TODO(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}})).To(Succeed())
+		Expect(controllers.VerifyNamespaceExistsInManagedCluster(context.TODO(), c, name)).To(Succeed())
 	})
 
 	It("createServiceAccountInManagedCluster uses an existing namespace", func() {

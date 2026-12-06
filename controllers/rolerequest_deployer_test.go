@@ -660,6 +660,11 @@ var _ = Describe("Deployer", func() {
 		managedClusterSAName := roles.GetServiceAccountNameInManagedCluster(saNamespace, saName)
 		oldNamespace := randomString()
 		newNamespace := randomString()
+		for _, name := range []string{oldNamespace, newNamespace} {
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+			Expect(testEnv.Create(context.TODO(), ns)).To(Succeed())
+			waitForObject(context.TODO(), testEnv.Client, ns)
+		}
 
 		roleRequest := getRoleRequest(nil, nil, saNamespace, saName)
 		roleRequest.Spec.ManagedClusterServiceAccountNamespace = oldNamespace
