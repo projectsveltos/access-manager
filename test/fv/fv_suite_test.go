@@ -113,6 +113,8 @@ var _ = BeforeSuite(func() {
 	} else {
 		verifySveltosCluster()
 	}
+
+	verifySveltosNamespaceInWorkloadCluster()
 })
 
 func verifySveltosCluster() {
