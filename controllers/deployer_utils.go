@@ -82,14 +82,21 @@ func getManagedClusterServiceAccountNamespace(roleRequest *libsveltosv1beta1.Rol
 }
 
 // createServiceAccountInManagedCluster create a ServiceAccount with passed in name in the namespace
-// the RoleRequest asks for (by default the projectsveltos namespace). The namespace is never created:
-// it must already exist. If it does not, an error is returned and the RoleRequest is retried.
+// the RoleRequest asks for (by default the projectsveltos namespace). A namespace chosen by the RoleRequest is
+// never created: it must already exist. If it does not, an error is returned and the RoleRequest is retried.
+// The Sveltos namespace is created when missing: it is Sveltos' own, and in agentless mode there is no agent
+// in the managed cluster creating it.
 func createServiceAccountInManagedCluster(ctx context.Context, remoteClient client.Client,
 	roleRequest *libsveltosv1beta1.RoleRequest) error {
 
 	saNamespace := getManagedClusterServiceAccountNamespace(roleRequest)
 
-	err := verifyNamespaceExistsInManagedCluster(ctx, remoteClient, saNamespace)
+	var err error
+	if saNamespace == getSveltosNamespace() {
+		err = createNamespaceInManagedCluster(ctx, remoteClient, saNamespace)
+	} else {
+		err = verifyNamespaceExistsInManagedCluster(ctx, remoteClient, saNamespace)
+	}
 	if err != nil {
 		return err
 	}

@@ -160,13 +160,23 @@ var _ = Describe("Deployer utils", func() {
 		Expect(controllers.CreateServiceAccountInManagedCluster(context.TODO(), c, roleRequest)).To(Succeed())
 	})
 
-	It("createServiceAccountInManagedCluster fails if the Sveltos namespace does not exist", func() {
+	It("createServiceAccountInManagedCluster creates the Sveltos namespace if it does not exist", func() {
+		// In agentless mode there is no agent in the managed cluster creating the namespace Sveltos runs in
 		c := fake.NewClientBuilder().WithScheme(scheme).Build()
 
-		roleRequest := getRoleRequest([]corev1.ConfigMap{}, []corev1.Secret{}, randomString(), randomString())
-		err := controllers.CreateServiceAccountInManagedCluster(context.TODO(), c, roleRequest)
-		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring(controllers.GetSveltosNamespace()))
+		saNamespace := randomString()
+		saName := randomString()
+		roleRequest := getRoleRequest([]corev1.ConfigMap{}, []corev1.Secret{}, saNamespace, saName)
+		Expect(controllers.CreateServiceAccountInManagedCluster(context.TODO(), c, roleRequest)).To(Succeed())
+
+		Expect(c.Get(context.TODO(), types.NamespacedName{Name: controllers.GetSveltosNamespace()},
+			&corev1.Namespace{})).To(Succeed())
+		Expect(c.Get(context.TODO(),
+			types.NamespacedName{
+				Namespace: controllers.GetSveltosNamespace(),
+				Name:      roles.GetServiceAccountNameInManagedCluster(saNamespace, saName),
+			},
+			&corev1.ServiceAccount{})).To(Succeed())
 	})
 
 	It("verifyNamespaceExistsInManagedCluster does not create the namespace", func() {
